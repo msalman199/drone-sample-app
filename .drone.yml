@@ -1,0 +1,23 @@
+kind: pipeline
+type: docker
+name: default
+
+steps:
+- name: test
+  image: node:16-alpine
+  commands:
+  - npm install
+  - npm test
+
+- name: notify
+  image: alpine
+  commands:
+  - echo "Build completed successfully!"
+  when:
+    status:
+    - success
+
+trigger:
+  branch:
+  - main
+  - develop
