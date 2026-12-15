@@ -10,3 +10,4 @@ function testAddition() {
 
 const allPassed = [testAddition()].every(Boolean);
 process.exit(allPassed ? 0 : 1);
+// trigger
