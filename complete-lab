@@ -1,0 +1,701 @@
+Lab 17: Integrating Drone CI with Prometheus and Grafana
+Objectives
+By the end of this lab, you will be able to:
+
+Deploy a self-contained CI/CD observability stack (Gitea, Drone CI, Prometheus, Grafana) with Docker Compose on a single network
+Authenticate against Gitea and Drone using tokens and push a real repository that triggers a Drone pipeline build
+Build a Drone CI monitoring dashboard in Grafana by hand, using exact PromQL queries and panel configuration steps
+Configure a working alerting path from Prometheus through Grafana to a local webhook receiver, with a hostname that actually resolves inside Docker
+Back up and restore the entire lab environment, including the sample application and its pipeline definition
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of CI/CD concepts and pipelines
+Familiarity with Linux command line operations
+Knowledge of Docker containers and Docker Compose
+Understanding of YAML configuration files
+Basic knowledge of Git version control
+Install the required tools with these exact commands:
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y curl wget git vim jq python3
+
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+sudo systemctl start docker
+sudo systemctl enable docker
+
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Apply group membership without logging out
+newgrp docker
+
+docker --version
+docker-compose --version
+Create the project directory structure that the rest of the lab assumes:
+
+mkdir -p ~/drone-monitoring-lab
+cd ~/drone-monitoring-lab
+
+mkdir -p config/drone config/prometheus config/grafana/provisioning/datasources \
+         config/grafana/provisioning/dashboards config/grafana/provisioning/alerting
+mkdir -p data/gitea data/drone data/prometheus data/grafana
+mkdir -p sample-app
+
+sudo chown -R $USER:$USER ~/drone-monitoring-lab
+Task 1: Deploy the Stack (Gitea, Drone, Prometheus, Grafana)
+Step 1.1: Write Configuration Files and Docker Compose
+All services below are attached to a single explicit user-defined network (monitoring-net) so that Docker's internal DNS resolves service names like drone-server and prometheus correctly. This is required for both Prometheus scraping and Drone-to-Gitea OAuth callbacks to work.
+
+Create the Drone server environment file:
+
+cat > ~/drone-monitoring-lab/config/drone/server.env << 'EOF'
+DRONE_GITEA_SERVER=http://gitea:3000
+DRONE_GITEA_CLIENT_ID=drone
+DRONE_GITEA_CLIENT_SECRET=drone-secret
+DRONE_RPC_SECRET=super-secret-rpc-token
+DRONE_SERVER_HOST=localhost:8080
+DRONE_SERVER_PROTO=http
+DRONE_USER_CREATE=username:admin,admin:true
+DRONE_LOGS_DEBUG=true
+DRONE_PROMETHEUS_ANONYMOUS_ACCESS=true
+EOF
+Create the Docker Compose file with an explicit shared network for every service:
+
+cat > ~/drone-monitoring-lab/docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  gitea:
+    image: gitea/gitea:1.20
+    container_name: gitea
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__database__DB_TYPE=sqlite3
+      - GITEA__server__ROOT_URL=http://localhost:3000/
+      - GITEA__security__INSTALL_LOCK=true
+      - GITEA__security__SECRET_KEY=changeme
+      - GITEA__oauth2_client__REGISTER_EMAIL_CONFIRM=false
+      - GITEA__oauth2_client__ENABLE_AUTO_REGISTRATION=true
+    restart: always
+    volumes:
+      - ./data/gitea:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "3000:3000"
+      - "2222:22"
+    networks:
+      - monitoring-net
+
+  drone-server:
+    image: drone/drone:2.20
+    container_name: drone-server
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data/drone:/data
+    env_file:
+      - ./config/drone/server.env
+    restart: always
+    depends_on:
+      - gitea
+    networks:
+      - monitoring-net
+
+  drone-runner:
+    image: drone/drone-runner-docker:1.8
+    container_name: drone-runner
+    ports:
+      - "3001:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-secret-rpc-token
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    restart: always
+    depends_on:
+      - drone-server
+    networks:
+      - monitoring-net
+
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./config/prometheus/drone_rules.yml:/etc/prometheus/drone_rules.yml
+      - ./data/prometheus:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    restart: always
+    networks:
+      - monitoring-net
+
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: grafana
+    ports:
+      - "3002:3000"
+    volumes:
+      - ./data/grafana:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    restart: always
+    networks:
+      - monitoring-net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  webhook-receiver:
+    image: python:3.11-alpine
+    container_name: webhook-receiver
+    working_dir: /app
+    volumes:
+      - ./webhook-server.py:/app/webhook-server.py
+    command: ["python3", "/app/webhook-server.py"]
+    ports:
+      - "8081:8081"
+    restart: always
+    networks:
+      - monitoring-net
+
+networks:
+  monitoring-net:
+    name: drone-monitoring
+    driver: bridge
+EOF
+The webhook receiver now runs as its own container on monitoring-net, named webhook-receiver. This is the key fix that makes alert delivery work: Grafana's contact point will target http://webhook-receiver:8081/webhook (a name Docker's internal DNS can resolve), instead of the unreachable host.docker.internal:8081 from outside a container context.
+
+Create the Prometheus scrape configuration, targeting services by their Compose service names, which now resolve correctly because every service shares monitoring-net:
+
+cat > ~/drone-monitoring-lab/config/prometheus/prometheus.yml << 'EOF'
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - "drone_rules.yml"
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  - job_name: 'drone-server'
+    static_configs:
+      - targets: ['drone-server:80']
+    metrics_path: '/metrics'
+    scrape_interval: 10s
+
+  - job_name: 'drone-runner'
+    static_configs:
+      - targets: ['drone-runner:3000']
+    metrics_path: '/metrics'
+    scrape_interval: 10s
+EOF
+Create the alert rules file:
+
+cat > ~/drone-monitoring-lab/config/prometheus/drone_rules.yml << 'EOF'
+groups:
+  - name: drone_alerts
+    rules:
+      - alert: DroneBuildFailed
+        expr: increase(drone_build_count{status="failure"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Drone build failed"
+          description: "A Drone CI build has failed for repository {{ $labels.repo }}"
+
+      - alert: DroneServerDown
+        expr: up{job="drone-server"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Drone server is down"
+          description: "Drone server has been down for more than 1 minute"
+EOF
+Create the Grafana datasource and dashboard provisioning configuration (this auto-registers Prometheus and prepares an empty "Drone CI" folder; the dashboard itself is built manually in Task 2 so you learn the query syntax rather than importing an opaque JSON blob):
+
+cat > ~/drone-monitoring-lab/config/grafana/provisioning/datasources/prometheus.yml << 'EOF'
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+EOF
+
+cat > ~/drone-monitoring-lab/config/grafana/provisioning/dashboards/dashboard.yml << 'EOF'
+apiVersion: 1
+
+providers:
+  - name: 'drone-dashboards'
+    orgId: 1
+    folder: 'Drone CI'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+EOF
+Create the webhook receiver script that Grafana will call on alert:
+
+cat > ~/drone-monitoring-lab/webhook-server.py << 'EOF'
+#!/usr/bin/env python3
+import http.server
+import socketserver
+import json
+from datetime import datetime
+
+class WebhookHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        content_length = int(self.headers.get('Content-Length', 0))
+        post_data = self.rfile.read(content_length)
+
+        print(f"\n[{datetime.now()}] Received webhook on {self.path}:")
+        try:
+            data = json.loads(post_data.decode('utf-8'))
+            print(json.dumps(data, indent=2))
+        except Exception:
+            print(post_data.decode('utf-8'))
+
+        self.send_response(200)
+        self.send_header('Content-type', 'text/plain')
+        self.end_headers()
+        self.wfile.write(b'OK')
+
+    def log_message(self, format, *args):
+        return
+
+PORT = 8081
+with socketserver.TCPServer(("0.0.0.0", PORT), WebhookHandler) as httpd:
+    print(f"Webhook server listening on 0.0.0.0:{PORT}")
+    httpd.serve_forever()
+EOF
+Step 1.2: Start the Stack and Verify Connectivity
+cd ~/drone-monitoring-lab
+docker-compose up -d
+
+echo "Waiting for services to initialize..."
+sleep 45
+
+docker-compose ps
+Deliverable: docker-compose ps shows all six containers (gitea, drone-server, drone-runner, prometheus, grafana, webhook-receiver) in the Up state.
+
+Verify cross-container DNS resolution works on the shared network before moving on:
+
+docker exec prometheus wget -qO- http://drone-server:80/metrics | head -5
+docker exec grafana wget -qO- http://webhook-receiver:8081/ 2>&1 | head -3
+Expected result: The first command prints Prometheus-format metric lines starting with # HELP or # TYPE (proving Prometheus can reach Drone by hostname). The second command returns a response or a connection-refused-on-GET message (webhook server only implements POST) rather than a DNS resolution failure â confirming Grafana can resolve webhook-receiver by name.
+
+Check that Prometheus targets are healthy:
+
+curl -s http://localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {job: .labels.job, health: .health}'
+Deliverable: JSON output showing "health": "up" for jobs prometheus, drone-server, and drone-runner.
+
+Task 2: Authenticate, Trigger a Real Build, and Build the Dashboard by Hand
+Step 2.1: Configure Gitea, Generate SSH Keys, and Push a Triggering Repository
+Complete the Gitea web installer first:
+
+Open http://localhost:3000 in your browser.
+The install screen appears. Leave database type as SQLite3 (already set by environment variables), set Site Title to Drone Lab, and under Administrator Account Settings create:
+Username: admin
+Password: admin123
+Email: admin@example.com
+Click Install Gitea.
+Log in with admin / admin123.
+Generate an SSH key pair on your lab machine and register it with Gitea:
+
+ssh-keygen -t ed25519 -C "drone-lab" -f ~/.ssh/gitea_lab -N ""
+cat ~/.ssh/gitea_lab.pub
+Copy the printed public key, then in the Gitea web UI go to Settings > SSH/GPG Keys > Add Key, paste it, and click Add Key.
+
+Add an SSH config entry so git uses this key and the mapped port automatically:
+
+cat >> ~/.ssh/config << 'EOF'
+Host gitea-lab
+    HostName localhost
+    Port 2222
+    User git
+    IdentityFile ~/.ssh/gitea_lab
+    StrictHostKeyChecking no
+EOF
+chmod 600 ~/.ssh/config
+Test the SSH connection:
+
+ssh -T gitea-lab
+Expected result: A message like Hi there, admin! You've successfully authenticated....
+
+Create a personal access token for API/OAuth use. In the Gitea UI go to Settings > Applications > Generate New Token, name it drone-token, select scopes repo and admin:repo_hook, click Generate Token, and copy the value. Store it in an environment variable:
+
+export GITEA_TOKEN="paste-your-token-here"
+Create a new repository via the API (this is faster and scriptable, avoiding further manual UI steps):
+
+curl -s -X POST "http://localhost:3000/api/v1/user/repos" \
+  -H "Authorization: token ${GITEA_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"drone-sample-app","private":false,"auto_init":false}' | jq '.full_name'
+Deliverable: Output showing "admin/drone-sample-app".
+
+Now register OAuth so Drone can talk to Gitea. In the Gitea UI go to Settings (site admin, gear icon) > Applications > Manage OAuth2 Applications > Create a new OAuth2 Application, set:
+
+Application Name: drone
+Redirect URI: http://localhost:8080/login
+Click Create Application, then copy the generated Client ID and Client Secret. Update the Drone env file with the real values and restart Drone:
+
+sed -i "s/DRONE_GITEA_CLIENT_ID=drone/DRONE_GITEA_CLIENT_ID=<paste-client-id>/" ~/drone-monitoring-lab/config/drone/server.env
+sed -i "s/DRONE_GITEA_CLIENT_SECRET=drone-secret/DRONE_GITEA_CLIENT_SECRET=<paste-client-secret>/" ~/drone-monitoring-lab/config/drone/server.env
+
+cd ~/drone-monitoring-lab
+docker-compose restart drone-server
+sleep 10
+Log into Drone at http://localhost:8080 â you will be redirected to Gitea to authorize the drone OAuth application; click Authorize Application. You land back on the Drone dashboard listing your repositories.
+
+In the Drone UI, find admin/drone-sample-app and click Activate Repository.
+
+Step 2.2: Push the Sample Application to Trigger a Build
+Populate the sample application locally:
+
+mkdir -p ~/drone-monitoring-lab/sample-app
+cd ~/drone-monitoring-lab/sample-app
+git init -b main
+
+cat > package.json << 'EOF'
+{
+  "name": "drone-sample-app",
+  "version": "1.0.0",
+  "description": "Sample app for Drone CI monitoring",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "node test.js"
+  }
+}
+EOF
+
+cat > app.js << 'EOF'
+const http = require('http');
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, {'Content-Type': 'text/plain'});
+  res.end('Hello from Drone CI Sample App!\n');
+});
+
+const port = process.env.PORT || 3000;
+server.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+EOF
+
+cat > test.js << 'EOF'
+function testAddition() {
+  const result = 2 + 2;
+  if (result === 4) {
+    console.log('Addition test passed');
+    return true;
+  }
+  console.log('Addition test failed');
+  return false;
+}
+
+const allPassed = [testAddition()].every(Boolean);
+process.exit(allPassed ? 0 : 1);
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --omit=dev
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: default
+
+steps:
+- name: test
+  image: node:16-alpine
+  commands:
+  - npm install
+  - npm test
+
+- name: notify
+  image: alpine
+  commands:
+  - echo "Build completed successfully!"
+  when:
+    status:
+    - success
+
+trigger:
+  branch:
+  - main
+  - develop
+EOF
+
+git add .
+git commit -m "Initial commit: sample app with passing tests"
+git remote add origin gitea-lab:admin/drone-sample-app.git
+git push -u origin main
+Deliverable: The push succeeds, and within about 15 seconds a build appears automatically in Drone at http://localhost:8080/admin/drone-sample-app, showing a green/success status for both test and notify steps.
+
+Now produce a failing build to validate the alerting pipeline you will wire up in Task 3. Break the test on a branch:
+
+git checkout -b develop
+sed -i "s/const result = 2 + 2;/const result = 2 + 3;/" test.js
+git add test.js
+git commit -m "Introduce failing test"
+git push origin develop
+Deliverable: A second build appears in Drone for the develop branch and shows a red/failure status on the test step. Confirm the failure is visible in Prometheus:
+
+curl -s 'http://localhost:9090/api/v1/query?query=increase(drone_build_count%7Bstatus%3D%22failure%22%7D%5B15m%5D)' | jq '.data.result'
+Expected result: A non-empty JSON array showing a value greater than 0, confirming Prometheus recorded the failing build.
+
+Step 2.3: Build the Grafana Dashboard Panel by Panel
+Log into Grafana at http://localhost:3002 with admin / admin123. Confirm the Prometheus datasource is already provisioned by going to Connections > Data sources â you should see Prometheus listed with a green "Data source is working" status when you open it and click Save & test.
+
+Create the dashboard:
+
+Click Dashboards > New > New Dashboard.
+Click Add visualization, select the Prometheus datasource.
+Build each of the five panels below by entering the given PromQL query into the query editor, setting the panel type from the Panel options dropdown on the right, giving it the specified title, and clicking Apply.
+Panel 1 â Build Success Rate
+
+Panel type: Stat
+Query: (sum(rate(drone_build_count{status="success"}[15m])) / sum(rate(drone_build_count[15m]))) * 100
+Title: Build Success Rate
+Under Standard options, set Unit to Percent (0-100).
+Panel 2 â Total Builds
+
+Panel type: Stat
+Query: sum(drone_build_count)
+Title: Total Builds
+Panel 3 â Build Duration
+
+Panel type: Time series
+Query: drone_build_time
+Legend: set Legend > Custom values to {{repo}} - {{branch}}
+Title: Build Duration
+Under Standard options, set Unit to seconds (s).
+Panel 4 â Builds by Status
+
+Panel type: Pie chart
+Query: sum by (status) (drone_build_count)
+Legend: {{status}}
+Title: Builds by Status
+Panel 5 â Active Runners
+
+Panel type: Stat
+Query: drone_runner_count
+Title: Active Runners
+After adding all five panels, click the Save dashboard icon (top right), name it Drone CI Monitoring Dashboard, choose folder Drone CI, and click Save.
+
+Deliverable: The dashboard Drone CI Monitoring Dashboard appears under the Drone CI folder in Dashboards, contains all five panels, and Panel 1 (Build Success Rate) displays a numeric percentage reflecting the one successful and one failed build you triggered in Step 2.2 (approximately 50 percent, since you have one success and one failure recorded).
+
+Task 3: Configure Alerting from Prometheus/Grafana to the Webhook Receiver
+Step 3.1: Create a Grafana Contact Point and Alert Rule
+Since Grafana runs in a container on monitoring-net alongside webhook-receiver, the contact point must use the Docker service name, not host.docker.internal or localhost.
+
+In the Grafana UI, go to Alerting > Contact points > Add contact point:
+
+Name: webhook-alerts
+Integration: Webhook
+URL: http://webhook-receiver:8081/webhook
+HTTP Method: POST
+Click Save contact point.
+
+Go to Alerting > Notification policies, click Edit on the default policy, set Default contact point to webhook-alerts, and click Save.
+
+Now create the alert rule. Go to Alerting > Alert rules > New alert rule:
+
+Rule name: Drone Build Failed
+Query A (Prometheus): increase(drone_build_count{status="failure"}[5m])
+Condition: IS ABOVE 0
+Evaluation group: create a new folder drone-alerts, evaluation interval 1m
+Pending period: 0s
+Under Labels and notifications, set contact point to webhook-alerts
+Click Save rule and exit.
+
+Step 3.2: Verify End-to-End Alert Delivery
+Watch the webhook receiver's logs in real time:
+
+docker logs -f webhook-receiver
+In a separate terminal, confirm the failing develop branch build from Task 2 is still within the 5-minute window used by the alert query, or trigger a fresh failure to be sure:
+
+cd ~/drone-monitoring-lab/sample-app
+git checkout develop
+echo "// trigger" >> test.js
+git commit -am "Trigger another failing build for alert test"
+git push origin develop
+Wait up to two minutes (Drone build time plus Grafana's 1-minute evaluation interval), then check the docker logs -f webhook-receiver terminal.
+
+Deliverable: The webhook receiver terminal prints a Received webhook on /webhook entry containing a JSON payload with "status": "firing" and an alert named Drone Build Failed. This confirms the full path Prometheus (metrics) -> Grafana (alert evaluation) -> webhook-receiver (notification) works correctly using resolvable Docker network names throughout.
+
+Stop watching logs with Ctrl+C once you have confirmed the firing alert.
+
+Task 4: Backup, Restore, and System Validation
+Step 4.1: Create a Complete Backup Script
+cat > ~/drone-monitoring-lab/backup.sh << 'EOF'
+#!/bin/bash
+set -e
+
+BACKUP_DIR=~/drone-monitoring-backups
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+BACKUP_FILE="drone-monitoring-backup_${TIMESTAMP}.tar.gz"
+
+mkdir -p "$BACKUP_DIR"
+
+echo "Stopping services for a consistent backup..."
+cd ~/drone-monitoring-lab
+docker-compose stop
+
+echo "Creating backup archive..."
+tar -czf "${BACKUP_DIR}/${BACKUP_FILE}" \
+  -C ~ \
+  --exclude='drone-monitoring-lab/data/prometheus/wal' \
+  drone-monitoring-lab
+
+echo "Restarting services..."
+docker-compose start
+
+echo "Backup complete: ${BACKUP_DIR}/${BACKUP_FILE}"
+ls -lh "${BACKUP_DIR}/${BACKUP_FILE}"
+EOF
+
+chmod +x ~/drone-monitoring-lab/backup.sh
+Run the backup and confirm the archive was created:
+
+~/drone-monitoring-lab/backup.sh
+Deliverable: A file named drone-monitoring-backup_<timestamp>.tar.gz appears in ~/drone-monitoring-backups, and docker-compose ps shows all services running again after the script completes.
+
+Step 4.2: Create a Complete Restore Script and Validate It
+cat > ~/drone-monitoring-lab/restore.sh << 'EOF'
+#!/bin/bash
+set -e
+
+if [ -z "$1" ]; then
+  echo "Usage: $0 <path-to-backup-tar.gz>"
+  exit 1
+fi
+
+BACKUP_FILE="$1"
+TARGET_DIR=~
+
+if [ ! -f "$BACKUP_FILE" ]; then
+  echo "Backup file not found: $BACKUP_FILE"
+  exit 1
+fi
+
+echo "Stopping any running stack before restore..."
+if [ -d ~/drone-monitoring-lab ]; then
+  cd ~/drone-monitoring-lab && docker-compose down || true
+fi
+
+echo "Extracting backup to ${TARGET_DIR}..."
+tar -xzf "$BACKUP_FILE" -C "$TARGET_DIR"
+
+# The archive contains the full drone-monitoring-lab tree, including
+# config/, data/, docker-compose.yml, webhook-server.py, and sample-app/
+# with its .drone.yml and application source. Verify the critical paths
+# exist after extraction so an incomplete backup fails loudly.
+REQUIRED_PATHS=(
+  "drone-monitoring-lab/docker-compose.yml"
+  "drone-monitoring-lab/webhook-server.py"
+  "drone-monitoring-lab/config/prometheus/prometheus.yml"
+  "drone-monitoring-lab/config/prometheus/drone_rules.yml"
+  "drone-monitoring-lab/config/grafana/provisioning/datasources/prometheus.yml"
+  "drone-monitoring-lab/sample-app/.drone.yml"
+  "drone-monitoring-lab/sample-app/app.js"
+)
+
+echo "Validating restored structure..."
+for path in "${REQUIRED_PATHS[@]}"; do
+  if [ -e "${TARGET_DIR}/${path}" ]; then
+    echo "  OK: ${path}"
+  else
+    echo "  MISSING: ${path}"
+    exit 1
+  fi
+done
+
+echo "Restarting services from restored configuration..."
+cd ~/drone-monitoring-lab
+docker-compose up -d
+
+echo "Restore complete. Run 'docker-compose ps' to confirm all services are up."
+EOF
+
+chmod +x ~/drone-monitoring-lab/restore.sh
+Validate the full backup-and-restore cycle:
+
+~/drone-monitoring-lab/restore.sh ~/drone-monitoring-backups/drone-monitoring-backup_*.tar.gz
+sleep 20
+docker-compose ps
+Deliverable: The script prints OK: for all seven required paths (proving the sample application, its Drone pipeline, and every service configuration file were restored, not just the top-level directory), then docker-compose ps shows all six containers running again.
+
+Step 4.3: Run a Final System Validation
+cat > ~/drone-monitoring-lab/system-test.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Drone CI Monitoring System Test ==="
+
+declare -A services=( ["gitea"]=3000 ["drone-server"]=8080 ["prometheus"]=9090 ["grafana"]=3002 )
+
+for name in "${!services[@]}"; do
+  port=${services[$name]}
+  if curl -s -f "http://localhost:$port" > /dev/null; then
+    echo "OK: $name is healthy on port $port"
+  else
+    echo "FAIL: $name is not responding on port $port"
+  fi
+done
+
+echo ""
+echo "Checking Prometheus target health..."
+curl -s http://localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {job: .labels.job, health: .health}'
+
+echo ""
+echo "Checking build failure metric is present..."
+curl -s 'http://localhost:9090/api/v1/query?query=drone_build_count' | jq '.data.result | length'
+
+echo ""
+echo "=== Test Complete ==="
+EOF
+
+chmod +x ~/drone-monitoring-lab/system-test.sh
+./system-test.sh
+Deliverable: The script prints OK for all four services, shows "health": "up" for the drone-server and drone-runner Prometheus jobs, and reports a non-zero result count for drone_build_count, confirming the whole stack â including the builds triggered in Task 2 â is intact after the restore.
+
+Expected Outcomes
+A fully networked Docker Compose stack (Gitea, Drone CI, Prometheus, Grafana, webhook receiver) where every hostname used in configuration actually resolves because all services share one explicit bridge network.
+A hand-built Grafana dashboard with five working panels driven by real metrics from an authenticated Gitea repository and a Drone pipeline that you triggered with both a passing and a failing build.
+A verified alert path from Prometheus through Grafana to a webhook receiver, observed firing in real time, plus backup and restore scripts that provably reconstruct the complete environment, including the sample application and its pipeline.
+Conclusion
+In this lab you built a complete CI/CD observability pipeline from scratch: a Gitea and Drone CI installation authenticated with SSH keys and OAuth, a Prometheus instance scraping Drone metrics over a properly networked Docker Compose stack, and a Grafana dashboard you constructed panel by panel using real PromQL queries against builds you personally triggered. You also configured and verified a live alert path from a Prometheus-backed Grafana rule to a webhook receiver reachable by its Docker service name, and you proved your backup and restore scripts reconstruct the entire environment, including the sample application and its .drone.yml pipeline, not just the top-level directory. If you want to extend this work, try adding a second pipeline step that builds and pushes a Docker image with plugins/docker, add a Grafana alert for sustained high failure rates using a longer rolling window, or replace the webhook receiver with a real Slack or email integration to practice production-style alert routing.
