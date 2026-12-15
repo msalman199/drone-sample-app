@@ -1,5 +1,5 @@
 function testAddition() {
-  const result = 2 + 2;
+  const result = 2 + 3;
   if (result === 4) {
     console.log('Addition test passed');
     return true;
